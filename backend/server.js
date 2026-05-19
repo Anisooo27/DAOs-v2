@@ -2,6 +2,29 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const { ethers } = require('ethers');
+
+// Monkeypatch FilterIdEventSubscriber to avoid Ethers v6 polling crash on Hardhat
+try {
+  const { FilterIdEventSubscriber, FilterIdPendingSubscriber } = require('./node_modules/ethers/lib.commonjs/providers/subscriber-filterid.js');
+  if (FilterIdEventSubscriber && FilterIdEventSubscriber.prototype) {
+    const origEmit = FilterIdEventSubscriber.prototype._emitResults;
+    FilterIdEventSubscriber.prototype._emitResults = async function(provider, results) {
+      if (!results || results.length === 0) return;
+      return origEmit.call(this, provider, results);
+    };
+  }
+  if (FilterIdPendingSubscriber && FilterIdPendingSubscriber.prototype) {
+    const origEmit = FilterIdPendingSubscriber.prototype._emitResults;
+    FilterIdPendingSubscriber.prototype._emitResults = async function(provider, results) {
+      if (!results || results.length === 0) return;
+      return origEmit.call(this, provider, results);
+    };
+  }
+  console.log('[patch] Successfully patched Ethers FilterId subscribers.');
+} catch (e) {
+  console.warn('[patch] Failed to patch Ethers:', e.message);
+}
+
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
@@ -99,11 +122,11 @@ app.post('/rpc/mine', async (req, res) => {
         const govContract = new ethers.Contract(addrs.governorAddress, GOV_ABI, provider);
         try {
           const s = Number(await govContract.state(proposalId));
-          const shortId = proposalId.toString().slice(0, 15) + '...';
+          const proposalIdStr = proposalId.toString();
           if (s === 3) {
-            console.log(`\n[EVENT] ProposalDefeated: ${shortId} - majority Against or quorum not met`);
+            console.log(`\n[EVENT] ProposalDefeated: ${proposalIdStr}`);
           } else if (s === 4) {
-            console.log(`\n[EVENT] ProposalSucceeded: ${shortId} - majority For and quorum met`);
+            console.log(`\n[EVENT] ProposalSucceeded: ${proposalIdStr}`);
           }
         } catch (e) {
           console.error(`[ERROR] Proposal state check failed for ${proposalId}`);
@@ -133,91 +156,168 @@ if (require.main === module) {
   const freshAddrs = getAddresses();
   const liveGovernorAddress = freshAddrs.governorAddress || GOVERNOR_ADDRESS;
 
+  async function subscribeToEvent(contract, eventName, handler, provider) {
+    try {
+      const filter = contract.filters[eventName]();
+      const logs = await contract.queryFilter(filter, 0);
+      if (logs && logs.length > 0) {
+        logs.forEach(log => {
+          try {
+            if (log.eventName === eventName) {
+              handler(...log.args);
+            }
+          } catch (e) {}
+        });
+      }
+    } catch (err) {
+      console.error(`[ERROR] Failed to fetch historical logs for ${eventName}:`, err.message);
+    }
+
+    const safeHandler = (...results) => {
+      if (!results || results.length === 0) return;
+      handler(...results);
+    };
+
+    contract.once(eventName, (...results) => {
+      safeHandler(...results);
+      contract.on(eventName, safeHandler);
+    });
+  }
+
+  const trackedProposals = new Map();
+  const loggedStates = new Set();
+
+  async function checkProposalState(proposalId, governorContract) {
+    try {
+      const proposalIdStr = proposalId.toString();
+      const s = Number(await governorContract.state(proposalId));
+      
+      if (s === 3) { // Defeated
+        const key = `${proposalIdStr}-defeated`;
+        if (!loggedStates.has(key)) {
+          loggedStates.add(key);
+          console.log(`\n[EVENT] ProposalDefeated: ${proposalIdStr}`);
+        }
+      } else if (s === 4) { // Succeeded
+        const key = `${proposalIdStr}-succeeded`;
+        if (!loggedStates.has(key)) {
+          loggedStates.add(key);
+          console.log(`\n[EVENT] ProposalSucceeded: ${proposalIdStr}`);
+        }
+      } else if (s === 5 || s === 7) { // Queued or Executed implies Succeeded in the past
+        const succeedKey = `${proposalIdStr}-succeeded`;
+        if (!loggedStates.has(succeedKey)) {
+          loggedStates.add(succeedKey);
+          console.log(`\n[EVENT] ProposalSucceeded: ${proposalIdStr}`);
+        }
+      }
+    } catch (e) {
+      // Ignore errors if proposal is not yet on-chain
+    }
+  }
+
   if (liveGovernorAddress) {
     const evtProvider = new ethers.JsonRpcProvider(RPC_URL);
     const governorContract = new ethers.Contract(liveGovernorAddress, GOVERNOR_ABI, evtProvider);
     
-    // ── Safe event iterator guard ─────────────────────────────────────────
-    // Wraps raw results from FilterIdEventSubscriber._emitResults so that a
-    // null / non-array payload never propagates as a TypeError crash.
-    function safeIterate(results, handler, eventName) {
-      try {
-        if (!results || !Array.isArray(results)) { return; }
-        results.forEach(handler);
-      } catch (err) {
-        console.error(`[ERROR] EventSubscriber failed for ${eventName} — skipping iteration`);
-      }
-    }
-
     // Clean logging of Governor events
-    governorContract.on('ProposalCreated', (...args) => {
+    subscribeToEvent(governorContract, 'ProposalCreated', (...args) => {
       try {
         const [proposalId, proposer,,,,,,,description] = args;
-        console.log(`\n[EVENT] ProposalCreated: ${proposalId.toString().slice(0, 15)}...`);
+        if (!proposalId) return;
+        console.log(`\n[EVENT] ProposalCreated: ${proposalId.toString()}`);
         console.log(`   Proposer: ${proposer}`);
         console.log(`   CID: ${description}`);
+        
+        // Track for post-tally state checking
+        trackedProposals.set(proposalId.toString(), true);
+        checkProposalState(proposalId, governorContract);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for ProposalCreated — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for ProposalCreated:', err.message);
       }
-    });
+    }, evtProvider);
 
-    governorContract.on('VoteCast', (...args) => {
+    subscribeToEvent(governorContract, 'VoteCast', (...args) => {
       try {
         const [voter, proposalId, support, weight] = args;
-        const supportLabel = support === 0n ? 'Against' : support === 1n ? 'For' : 'Abstain';
-        console.log(`\n[EVENT] VoteCast: ${voter} voted ${supportLabel} (weight: ${ethers.formatEther(weight)})`);
-        console.log(`   Proposal ID: ${proposalId.toString().slice(0, 15)}...`);
+        if (!voter) return;
+        const supportLabel = support === 0n || support === 0 ? 'Against' : support === 1n || support === 1 ? 'For' : 'Abstain';
+        const formattedWeight = weight ? ethers.formatEther(weight) : '0';
+        console.log(`\n[EVENT] VoteCast: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${formattedWeight})`);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteCast — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for VoteCast:', err.message);
       }
-    });
+    }, evtProvider);
 
-    governorContract.on('VoteCommitted', (...args) => {
+    subscribeToEvent(governorContract, 'VoteCommitted', (...args) => {
       try {
         const [proposalId, voter, commitment] = args;
+        if (!proposalId) return;
         console.log(`\n[EVENT] VoteCommitted: ${proposalId.toString()} by ${voter} (${commitment})`);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteCommitted — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for VoteCommitted:', err.message);
       }
-    });
+    }, evtProvider);
 
-    governorContract.on('VoteRevealed', (...args) => {
+    subscribeToEvent(governorContract, 'VoteRevealed', (...args) => {
       try {
         const [proposalId, voter, support, quadraticWeight] = args;
-        const supportLabel = support === 0n ? 'Against' : support === 1n ? 'For' : 'Abstain';
-        console.log(`\n[EVENT] VoteRevealed: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${ethers.formatEther(quadraticWeight)})`);
+        if (!proposalId) return;
+        const supportLabel = support === 0n || support === 0 ? 'Against' : support === 1n || support === 1 ? 'For' : 'Abstain';
+        const formattedWeight = quadraticWeight ? ethers.formatEther(quadraticWeight) : '0';
+        console.log(`\n[EVENT] VoteRevealed: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${formattedWeight})`);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteRevealed — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for VoteRevealed:', err.message);
       }
-    });
+    }, evtProvider);
 
-    governorContract.on('RevealRejected', (...args) => {
+    subscribeToEvent(governorContract, 'RevealRejected', (...args) => {
       try {
         const [proposalId, voter, reason] = args;
+        if (!proposalId) return;
         console.log(`\n[EVENT] RevealRejected: ${proposalId.toString()} by ${voter} (${reason})`);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for RevealRejected — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for RevealRejected:', err.message);
       }
-    });
+    }, evtProvider);
 
-    governorContract.on('VoteRejected', (...args) => {
+    subscribeToEvent(governorContract, 'VoteRejected', (...args) => {
       try {
         const [proposalId, voter, reason] = args;
+        if (!proposalId) return;
         console.log(`\n[EVENT] VoteRejected: ${proposalId.toString()} by ${voter} (${reason})`);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteRejected — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for VoteRejected:', err.message);
       }
-    });
+    }, evtProvider);
 
-    // The OpenZeppelin Governor does NOT emit ProposalDefeated natively;
-    // we detect it via /rpc/mine state check.
-    governorContract.on('ProposalExecuted', (...args) => {
+    subscribeToEvent(governorContract, 'ProposalQueued', (...args) => {
       try {
         const [proposalId] = args;
-        console.log(`\n[EVENT] ProposalExecuted: ${proposalId.toString().slice(0, 15)}...`);
+        if (!proposalId) return;
+        console.log(`\n[EVENT] ProposalQueued: ${proposalId.toString()}`);
+      } catch (err) {
+        console.error('[ERROR] EventSubscriber failed for ProposalQueued:', err.message);
+      }
+    }, evtProvider);
+
+    subscribeToEvent(governorContract, 'ProposalExecuted', (...args) => {
+      try {
+        const [proposalId] = args;
+        if (!proposalId) return;
+        console.log(`\n[EVENT] ProposalExecuted: ${proposalId.toString()}`);
         console.log(`   Execution completed successfully on-chain!`);
       } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for ProposalExecuted — skipping iteration');
+        console.error('[ERROR] EventSubscriber failed for ProposalExecuted:', err.message);
+      }
+    }, evtProvider);
+
+    // Watch for mining blocks to dynamically trigger Succeeded/Defeated checks
+    evtProvider.on('block', async (blockNumber) => {
+      for (const proposalIdStr of trackedProposals.keys()) {
+        try {
+          await checkProposalState(BigInt(proposalIdStr), governorContract);
+        } catch (e) {}
       }
     });
 
@@ -228,9 +328,11 @@ if (require.main === module) {
     const evtProvider = new ethers.JsonRpcProvider(RPC_URL);
     const TOKEN_ABI = ['event Transfer(address indexed from, address indexed to, uint256 value)'];
     const tokenContract = new ethers.Contract(freshAddrs.tokenAddress, TOKEN_ABI, evtProvider);
-    tokenContract.on('Transfer', (...args) => {
+    
+    subscribeToEvent(tokenContract, 'Transfer', (...args) => {
       try {
         const [from, to, value] = args;
+        if (!from) return;
         const amount = ethers.formatEther(value);
         if (from === ethers.ZeroAddress) {
           console.log(`\n[EVENT] FaucetMint: ${amount} GOV minted to ${to}`);
@@ -240,7 +342,8 @@ if (require.main === module) {
       } catch (err) {
         console.error('[ERROR] EventSubscriber failed for Transfer — skipping iteration');
       }
-    });
+    }, evtProvider);
+    
     console.log('[on-chain] Listening for Transfer events on ' + freshAddrs.tokenAddress);
   }
 

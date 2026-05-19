@@ -143,6 +143,15 @@ const GOVERNOR_ABI = [
     ],
     name: 'ProposalExecuted',
     type: 'event'
+  },
+  {
+    anonymous: false,
+    inputs: [
+      { indexed: false, internalType: 'uint256', name: 'proposalId', type: 'uint256' },
+      { indexed: false, internalType: 'uint256', name: 'eta',        type: 'uint256' }
+    ],
+    name: 'ProposalQueued',
+    type: 'event'
   }
 ];
 

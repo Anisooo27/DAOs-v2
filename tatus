@@ -1,0 +1,14 @@
+  backup/recipient-delegation-fix-20260420[m
+  feature-decentralizationUpgrade[m
+  feature-delegationLogic[m
+  feature-demoTest[m
+  feature-majorityCheck[m
+  feature/governance-enhancements[m
+  feature/maci-quadratic-governance[m
+* [32mfeature/quadratic-maci-governance[m
+  feature/recipient-delegation-fix[m
+  fix/backend-event-logging[m
+  fix/proposal-db-sync[m
+  main[m
+  restore-working-state[m
+  stable-backup[m
