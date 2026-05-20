@@ -1,4 +1,7 @@
+const originalLog = console.log;
+console.log = () => {};
 require('dotenv').config();
+console.log = originalLog;
 const express = require('express');
 const cors = require('cors');
 const { ethers } = require('ethers');
@@ -20,7 +23,7 @@ try {
       return origEmit.call(this, provider, results);
     };
   }
-  console.log('[patch] Successfully patched Ethers FilterId subscribers.');
+  // console.log('[patch] Successfully patched Ethers FilterId subscribers.');
 } catch (e) {
   console.warn('[patch] Failed to patch Ethers:', e.message);
 }
@@ -151,41 +154,35 @@ app.post('/rpc/log-vote-error', (req, res) => {
 
 if (require.main === module) {
   const PORT = process.env.PORT || 5000;
-  console.log('Backend starting. MongoDB dependency completely removed.');
+  // console.log('Backend starting. MongoDB dependency completely removed.');
 
   const freshAddrs = getAddresses();
   const liveGovernorAddress = freshAddrs.governorAddress || GOVERNOR_ADDRESS;
 
-  async function subscribeToEvent(contract, eventName, handler, provider) {
-    try {
-      const filter = contract.filters[eventName]();
-      const logs = await contract.queryFilter(filter, 0);
-      if (logs && logs.length > 0) {
-        logs.forEach(log => {
-          try {
-            if (log.eventName === eventName) {
-              handler(...log.args);
-            }
-          } catch (e) {}
-        });
-      }
-    } catch (err) {
-      console.error(`[ERROR] Failed to fetch historical logs for ${eventName}:`, err.message);
-    }
-
-    const safeHandler = (...results) => {
-      if (!results || results.length === 0) return;
-      handler(...results);
-    };
-
-    contract.once(eventName, (...results) => {
-      safeHandler(...results);
-      contract.on(eventName, safeHandler);
-    });
-  }
-
   const trackedProposals = new Map();
   const loggedStates = new Set();
+  const loggedEvents = new Set(); // For deduplication
+
+  function getLogInfo(log) {
+    const actual = (log && log.log) ? log.log : log;
+    return {
+      txHash: actual ? actual.transactionHash : undefined,
+      logIndex: actual ? actual.index : undefined
+    };
+  }
+
+  function deduplicateAndLog(txHash, logIndex, logMsg) {
+    if (!txHash || logIndex === undefined || logIndex === null) {
+      return false;
+    }
+    const key = `${txHash}-${logIndex}`;
+    if (!loggedEvents.has(key)) {
+      loggedEvents.add(key);
+      console.log(logMsg);
+      return true;
+    }
+    return false;
+  }
 
   async function checkProposalState(proposalId, governorContract) {
     try {
@@ -220,97 +217,107 @@ if (require.main === module) {
     const evtProvider = new ethers.JsonRpcProvider(RPC_URL);
     const governorContract = new ethers.Contract(liveGovernorAddress, GOVERNOR_ABI, evtProvider);
     
-    // Clean logging of Governor events
-    subscribeToEvent(governorContract, 'ProposalCreated', (...args) => {
-      try {
+    // Global Listeners for events
+    const handlers = {
+      'ProposalCreated': (log, args) => {
         const [proposalId, proposer,,,,,,,description] = args;
         if (!proposalId) return;
-        console.log(`\n[EVENT] ProposalCreated: ${proposalId.toString()}`);
-        console.log(`   Proposer: ${proposer}`);
-        console.log(`   CID: ${description}`);
-        
-        // Track for post-tally state checking
-        trackedProposals.set(proposalId.toString(), true);
-        checkProposalState(proposalId, governorContract);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for ProposalCreated:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'VoteCast', (...args) => {
-      try {
+        const msg = `\n[EVENT] ProposalCreated: ${proposalId.toString()}\n   Proposer: ${proposer}\n   CID: ${description}`;
+        const { txHash, logIndex } = getLogInfo(log);
+        if (deduplicateAndLog(txHash, logIndex, msg)) {
+          trackedProposals.set(proposalId.toString(), true);
+          checkProposalState(proposalId, governorContract);
+        }
+      },
+      'VoteCast': (log, args) => {
         const [voter, proposalId, support, weight] = args;
         if (!voter) return;
         const supportLabel = support === 0n || support === 0 ? 'Against' : support === 1n || support === 1 ? 'For' : 'Abstain';
         const formattedWeight = weight ? ethers.formatEther(weight) : '0';
-        console.log(`\n[EVENT] VoteCast: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${formattedWeight})`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteCast:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'VoteCommitted', (...args) => {
-      try {
+        const msg = `\n[EVENT] VoteCast: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${formattedWeight})`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
+      },
+      'VoteCommitted': (log, args) => {
         const [proposalId, voter, commitment] = args;
         if (!proposalId) return;
-        console.log(`\n[EVENT] VoteCommitted: ${proposalId.toString()} by ${voter} (${commitment})`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteCommitted:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'VoteRevealed', (...args) => {
-      try {
+        const msg = `\n[EVENT] VoteCommitted: ${proposalId.toString()} by ${voter} (${commitment})`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
+      },
+      'VoteRevealed': (log, args) => {
         const [proposalId, voter, support, quadraticWeight] = args;
         if (!proposalId) return;
         const supportLabel = support === 0n || support === 0 ? 'Against' : support === 1n || support === 1 ? 'For' : 'Abstain';
         const formattedWeight = quadraticWeight ? ethers.formatEther(quadraticWeight) : '0';
-        console.log(`\n[EVENT] VoteRevealed: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${formattedWeight})`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteRevealed:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'RevealRejected', (...args) => {
-      try {
+        const msg = `\n[EVENT] VoteRevealed: ${proposalId.toString()} choice=${supportLabel} by ${voter} (quadraticWeight=${formattedWeight})`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
+      },
+      'RevealRejected': (log, args) => {
         const [proposalId, voter, reason] = args;
         if (!proposalId) return;
-        console.log(`\n[EVENT] RevealRejected: ${proposalId.toString()} by ${voter} (${reason})`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for RevealRejected:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'VoteRejected', (...args) => {
-      try {
+        const msg = `\n[EVENT] RevealRejected: ${proposalId.toString()} by ${voter} (${reason})`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
+      },
+      'VoteRejected': (log, args) => {
         const [proposalId, voter, reason] = args;
         if (!proposalId) return;
-        console.log(`\n[EVENT] VoteRejected: ${proposalId.toString()} by ${voter} (${reason})`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for VoteRejected:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'ProposalQueued', (...args) => {
-      try {
+        const msg = `\n[EVENT] VoteRejected: ${proposalId.toString()} by ${voter} (${reason})`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
+      },
+      'ProposalQueued': (log, args) => {
         const [proposalId] = args;
         if (!proposalId) return;
-        console.log(`\n[EVENT] ProposalQueued: ${proposalId.toString()}`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for ProposalQueued:', err.message);
-      }
-    }, evtProvider);
-
-    subscribeToEvent(governorContract, 'ProposalExecuted', (...args) => {
-      try {
+        const msg = `\n[EVENT] ProposalQueued: ${proposalId.toString()}`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
+      },
+      'ProposalExecuted': (log, args) => {
         const [proposalId] = args;
         if (!proposalId) return;
-        console.log(`\n[EVENT] ProposalExecuted: ${proposalId.toString()}`);
-        console.log(`   Execution completed successfully on-chain!`);
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for ProposalExecuted:', err.message);
+        const msg = `\n[EVENT] ProposalExecuted: ${proposalId.toString()}\n   Execution completed successfully on-chain!`;
+        const { txHash, logIndex } = getLogInfo(log);
+        deduplicateAndLog(txHash, logIndex, msg);
       }
-    }, evtProvider);
+    };
+
+    const eventNames = Object.keys(handlers);
+    const deploymentBlock = 0;
+    
+    async function fetchHistoricalLogs() {
+      for (const eventName of eventNames) {
+        try {
+          const filter = governorContract.filters[eventName]();
+          const logs = await governorContract.queryFilter(filter, deploymentBlock);
+          logs.forEach(log => {
+            try {
+              handlers[eventName](log, log.args);
+            } catch (e) {}
+          });
+        } catch (err) {
+          console.error(`[ERROR] Failed to fetch historical logs for ${eventName}:`, err.message);
+        }
+      }
+    }
+    
+    // Initial fetch of historical logs
+    fetchHistoricalLogs();
+
+    // Register simple global live listeners
+    for (const eventName of eventNames) {
+      governorContract.on(eventName, (...args) => {
+        try {
+          const log = args[args.length - 1];
+          const eventArgs = (log && log.args) ? log.args : args.slice(0, -1);
+          handlers[eventName](log, eventArgs);
+        } catch (e) {
+          console.error(`[ERROR] Error in live listener for ${eventName}:`, e.message);
+        }
+      });
+    }
 
     // Watch for mining blocks to dynamically trigger Succeeded/Defeated checks
     evtProvider.on('block', async (blockNumber) => {
@@ -329,25 +336,50 @@ if (require.main === module) {
     const TOKEN_ABI = ['event Transfer(address indexed from, address indexed to, uint256 value)'];
     const tokenContract = new ethers.Contract(freshAddrs.tokenAddress, TOKEN_ABI, evtProvider);
     
-    subscribeToEvent(tokenContract, 'Transfer', (...args) => {
-      try {
-        const [from, to, value] = args;
-        if (!from) return;
-        const amount = ethers.formatEther(value);
-        if (from === ethers.ZeroAddress) {
-          console.log(`\n[EVENT] FaucetMint: ${amount} GOV minted to ${to}`);
-        } else {
-          console.log(`\n[EVENT] Transfer: ${amount} GOV from ${from} to ${to}`);
-        }
-      } catch (err) {
-        console.error('[ERROR] EventSubscriber failed for Transfer — skipping iteration');
+    const handler = (log, args) => {
+      const [from, to, value] = args;
+      if (!from) return;
+      const amount = ethers.formatEther(value);
+      
+      let msg = '';
+      if (from === ethers.ZeroAddress) {
+        msg = `\n[EVENT] FaucetMint: ${amount} GOV minted to ${to}`;
+      } else {
+        msg = `\n[EVENT] Transfer: ${amount} GOV from ${from} to ${to}`;
       }
-    }, evtProvider);
+      const { txHash, logIndex } = getLogInfo(log);
+      deduplicateAndLog(txHash, logIndex, msg);
+    };
+
+    const fetchHistoricalTransfers = async () => {
+      try {
+        const filter = tokenContract.filters.Transfer();
+        const logs = await tokenContract.queryFilter(filter, 0);
+        logs.forEach(log => {
+          try {
+            handler(log, log.args);
+          } catch(e) {}
+        });
+      } catch(e) {}
+    };
+
+    fetchHistoricalTransfers();
+
+    // Register simple global live listener for Transfer/FaucetMint
+    tokenContract.on('Transfer', (...args) => {
+      try {
+        const log = args[args.length - 1];
+        const eventArgs = (log && log.args) ? log.args : args.slice(0, -1);
+        handler(log, eventArgs);
+      } catch (e) {
+        console.error(`[ERROR] Error in live listener for Transfer:`, e.message);
+      }
+    });
     
     console.log('[on-chain] Listening for Transfer events on ' + freshAddrs.tokenAddress);
   }
 
-  app.listen(PORT, '0.0.0.0', () => console.log(`Backend server running on port ${PORT}`));
+  app.listen(PORT, '0.0.0.0', () => {});
 }
 
 module.exports = app;

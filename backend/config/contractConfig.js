@@ -1,5 +1,8 @@
 'use strict';
+const originalLog = console.log;
+console.log = () => {};
 require('dotenv').config();
+console.log = originalLog;
 
 // Minimal ABI — only the functions the backend needs to call.
 // Extracted from the compiled DAOGovernor artifact to keep the server lean.
